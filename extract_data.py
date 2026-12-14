@@ -1,0 +1,557 @@
+"""
+Read-only multi-year & all-time extractor for an Obsidian book library
+structured like Sapientia's Library_base.base (`Arte/Libros/Library/Authors`).
+
+Extracts all read books across all years, currently-reading titles, author
+metadata + portraits, and matches KindleHighlights notes to read books.
+Writes derived JSON and optimized thumbnails into the specified external output
+directory (never touching the Obsidian vault).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import unicodedata
+from collections import Counter, defaultdict
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+import yaml
+from PIL import Image, ImageOps
+
+from world_geo import COUNTRY_COORDS
+
+VISUAL_SHELVES = {"novela-grafica", "manga", "historia-arte"}
+
+COUNTRY_NORMALIZE = {
+    "England": "United Kingdom",
+    "Scotland": "United Kingdom",
+    "Wales": "United Kingdom",
+    "United Kingdom": "United Kingdom",
+    "Prussia": "Germany",
+    "Germany": "Germany",
+}
+
+SHORT_TITLE_OVERRIDES = {
+    "Poe: Stories and Poems: A Graphic Novel (A Haunting Visual Adaptation and Retelling of Edgar Allan Poe's Chilling Works - For Young Adults and Teens)": "Poe: Stories and Poems",
+    "Batman: The Court of Owls Saga: DC Compact Comics Edition": "Batman: Court of Owls",
+    "Watchmen: DC Compact Comics Edition": "Watchmen",
+    "Genghis Khan and the Making of the Modern World": "Genghis Khan & the Modern World",
+    "Los mitos que nos dieron traumas: México en el diván": "Los mitos que nos dieron traumas",
+    "Frankenstein: Junji Ito Story Collection": "Frankenstein (Junji Ito)",
+    "Persepolis: The Story of a Childhood": "Persepolis",
+    "Persepolis 2: The Story of a Return": "Persepolis 2",
+    "Hyperion (Hyperion Cantos, Num. 1)": "Hyperion",
+    "The Fall of Hyperion (Hyperion Cantos, Num. 2)": "The Fall of Hyperion",
+    "Endymion (Hyperion Cantos, Num. 3)": "Endymion",
+    "The Rise of Endymion (Hyperion Cantos, Num. 4)": "The Rise of Endymion",
+    "Hieronymus Bosch. The Complete Works. 45th Ed.": "Hieronymus Bosch: Complete Works",
+    "地獄星 レミナ [Jiigokusei Remina]": "Remina (地獄星 レミナ)",
+}
+
+
+def slugify(value: str) -> str:
+    norm = unicodedata.normalize("NFKD", value)
+    ascii_str = norm.encode("ascii", "ignore").decode("ascii").lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_str).strip("-")
+    if not slug:
+        slug = f"item-{abs(hash(value)) % 100000}"
+    return slug[:64]
+
+
+def norm_text(value: str) -> str:
+    norm = unicodedata.normalize("NFKD", value or "")
+    ascii_str = norm.encode("ascii", "ignore").decode("ascii").lower()
+    ascii_str = re.sub(r"\([^)]*\)", " ", ascii_str)
+    ascii_str = re.sub(r"[^a-z0-9]+", " ", ascii_str).strip()
+    return ascii_str
+
+
+def make_short_title(title: str) -> str:
+    if title in SHORT_TITLE_OVERRIDES:
+        return SHORT_TITLE_OVERRIDES[title]
+    cleaned = re.sub(r"\s*\((?:Spanish Edition|English Edition|Penguin Classics[^)]*|Alba Clásica[^)]*)\)\s*$", "", title, flags=re.I)
+    if len(cleaned) > 58 and ":" in cleaned:
+        left = cleaned.split(":", 1)[0].strip()
+        if len(left) >= 12:
+            cleaned = left
+    return cleaned.strip() or title
+
+
+def parse_markdown(path: Path) -> tuple[dict[str, Any], str]:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    match = re.match(r"^---\s*\r?\n(.*?)\r?\n---\s*\r?\n?(.*)", text, re.S)
+    if not match:
+        return {}, text
+    fm = yaml.safe_load(match.group(1)) or {}
+    return (fm if isinstance(fm, dict) else {}), match.group(2)
+
+
+def strip_wikilink(value: Any) -> str:
+    if value is None:
+        return ""
+    s = str(value).strip()
+    m = re.match(r"^\[\[(.*?)(?:\|(.*?))?\]\]$", s)
+    out = (m.group(2) or m.group(1).split("/")[-1]).strip() if m else s
+    return re.sub(r"\s+", " ", out)
+
+
+def wikilink_target(value: Any) -> str:
+    if value is None:
+        return ""
+    s = str(value).strip()
+    m = re.match(r"^\[\[(.*?)(?:\|.*?)?\]\]$", s)
+    return m.group(1).strip() if m else s
+
+
+def parse_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(float(str(value).strip()))
+    except (ValueError, TypeError):
+        return None
+
+
+def parse_iso_date(value: Any) -> str:
+    if value is None or value == "":
+        return ""
+    if isinstance(value, (date, datetime)):
+        return value.strftime("%Y-%m-%d")
+    s = str(value).strip()
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})", s)
+    return m.group(1) if m else ""
+
+
+def resolve_cover(raw_cover: Any, library_root: Path, att_index: dict[str, Path]) -> Path | None:
+    target = wikilink_target(raw_cover)
+    if not target:
+        return None
+    direct = library_root / target
+    if direct.exists():
+        return direct
+    by_name = att_index.get(Path(target).name.lower())
+    if by_name and by_name.exists():
+        return by_name
+    return None
+
+
+def optimize_cover(src: Path, dst: Path, max_w: int, max_h: int, quality: int) -> None:
+    if dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime:
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(src) as img:
+        img = ImageOps.exif_transpose(img)
+        if img.mode in ("RGBA", "LA", "P"):
+            bg = Image.new("RGB", img.size, (20, 20, 22))
+            rgba = img.convert("RGBA")
+            bg.paste(rgba, mask=rgba.split()[-1])
+            img = bg
+        else:
+            img = img.convert("RGB")
+        img.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
+        img.save(dst, format="JPEG", quality=quality, optimize=True, progressive=True)
+
+
+def optimize_portrait(src: Path, dst: Path, size: int, quality: int) -> None:
+    if dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime:
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(src) as img:
+        img = ImageOps.exif_transpose(img)
+        if img.mode in ("RGBA", "LA", "P"):
+            bg = Image.new("RGB", img.size, (20, 20, 22))
+            rgba = img.convert("RGBA")
+            bg.paste(rgba, mask=rgba.split()[-1])
+            img = bg
+        else:
+            img = img.convert("RGB")
+        fitted = ImageOps.fit(img, (size, size), method=Image.Resampling.LANCZOS, centering=(0.5, 0.22))
+        fitted.save(dst, format="JPEG", quality=quality, optimize=True, progressive=True)
+
+
+def classify_medium(shelves: list[str]) -> str:
+    sset = set(shelves)
+    if "historia-arte" in sset:
+        return "artbook"
+    if "manga" in sset:
+        return "manga"
+    if "novela-grafica" in sset:
+        return "graphic-novel"
+    return "prose"
+
+
+def classify_broad_medium(medium: str) -> str:
+    return "visual" if medium in {"manga", "graphic-novel", "artbook"} else "prose"
+
+
+def extract_matched_highlights(vault_root: Path, books: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Match KindleHighlights notes to read books and pick crisp, quotable excerpts."""
+    kh_root = vault_root / "Arte" / "Libros" / "BookNotes" / "KindleHighlights" / "Libros"
+    if not kh_root.exists():
+        return []
+
+    # Build lookup structures for read books
+    book_tokens = []
+    for b in books:
+        tn = norm_text(b["short_title"])
+        tn_full = norm_text(b["title"])
+        auth_last = {norm_text(a).split()[-1] for a in b["authors"] if norm_text(a)}
+        book_tokens.append((b, tn, tn_full, auth_last))
+
+    matched_highlights: list[dict[str, Any]] = []
+    seen_books: set[int] = set()
+
+    for md_path in sorted(kh_root.rglob("*.md")):
+        fm, body = parse_markdown(md_path)
+        ks = fm.get("kindle-sync") or {}
+        kh_title = str(ks.get("title") or md_path.stem)
+        kh_author = str(ks.get("author") or "")
+        kh_tn = norm_text(kh_title)
+        kh_stem = norm_text(md_path.stem.split("-", 1)[-1] if "-" in md_path.stem else md_path.stem)
+        kh_auth_toks = set(norm_text(kh_author + " " + md_path.stem.split("-", 1)[0]).split())
+
+        best_book = None
+        best_score = 0.0
+        for b, tn, tn_full, auth_last in book_tokens:
+            if not tn or len(tn) < 4:
+                continue
+            author_hit = bool(auth_last & kh_auth_toks)
+            score = 0.0
+            if tn == kh_tn or tn == kh_stem:
+                score = 1.0
+            elif tn in kh_tn or kh_stem in tn or tn in kh_stem:
+                if len(tn) >= 6 and (author_hit or len(tn) >= 12):
+                    score = 0.85 if author_hit else 0.72
+            elif tn_full and (tn_full in kh_tn or kh_tn in tn_full) and len(kh_tn) >= 6:
+                if author_hit:
+                    score = 0.8
+            if score > best_score:
+                best_score = score
+                best_book = b
+
+        if not best_book or best_score < 0.72 or best_book["id"] in seen_books:
+            continue
+
+        # Extract individual highlights
+        section = body.split("## Highlights", 1)[-1] if "## Highlights" in body else body
+        chunks = [c.strip() for c in re.split(r"\r?\n---\r?\n", section) if c.strip()]
+        candidates: list[tuple[int, str, str]] = []
+        for chunk in chunks:
+            loc_m = re.search(r"—\s*location:\s*\[(\d+)\]", chunk)
+            loc = loc_m.group(1) if loc_m else ""
+            cleaned = re.sub(r"\s*—\s*location:.*$", "", chunk, flags=re.S).strip()
+            cleaned = re.sub(r"\s*\^ref-\d+\s*$", "", cleaned).strip()
+            cleaned = re.sub(r"\s+", " ", cleaned)
+            if 55 <= len(cleaned) <= 340 and not cleaned.startswith("#"):
+                # Prefer crisp medium quotes around 160 chars
+                dist = abs(len(cleaned) - 165)
+                candidates.append((dist, loc, cleaned))
+
+        if not candidates:
+            continue
+        candidates.sort(key=lambda x: x[0])
+        seen_books.add(best_book["id"])
+
+        # Keep up to 4 top excerpts per matched book (up to 8 for 2026's Padres e hijos)
+        limit = 8 if best_book["year"] == 2026 else 3
+        for _, loc, txt in candidates[:limit]:
+            matched_highlights.append(
+                {
+                    "book_id": best_book["id"],
+                    "book": best_book["short_title"],
+                    "author": ", ".join(best_book["authors"]),
+                    "year": best_book["year"],
+                    "date_read": best_book["date_read"],
+                    "location": loc,
+                    "text": txt,
+                }
+            )
+
+    # Sort newest year first, then by book date
+    matched_highlights.sort(key=lambda h: (-h["year"], h["date_read"], h["book"]))
+    return matched_highlights
+
+
+def extract_library(vault_root: Path, out_root: Path, library_rel: str = "Arte/Libros/Library") -> dict[str, Any]:
+    library_root = vault_root / library_rel
+    authors_root = library_root / "Authors"
+    attachments_root = library_root / "Attachments"
+
+    if not authors_root.exists():
+        raise FileNotFoundError(f"Library Authors folder not found: {authors_root}")
+
+    assets_covers = out_root / "assets" / "covers"
+    assets_authors = out_root / "assets" / "authors"
+    assets_thumbs_covers = out_root / "assets" / "thumbs" / "covers"
+    assets_thumbs_authors = out_root / "assets" / "thumbs" / "authors"
+
+    att_index = {p.name.lower(): p for p in attachments_root.rglob("*") if p.is_file()}
+
+    raw_authors: dict[str, dict[str, Any]] = {}
+    raw_books: list[dict[str, Any]] = []
+
+    for md_path in sorted(authors_root.rglob("*.md")):
+        fm, _ = parse_markdown(md_path)
+        tags = fm.get("tags") or []
+        if isinstance(tags, str):
+            tags = [tags]
+        tags_norm = [str(t).strip().lower() for t in tags]
+
+        if "author" in tags_norm:
+            name = str(fm.get("name") or md_path.stem).strip()
+            raw_country = strip_wikilink(fm.get("country") or "")
+            norm_country = COUNTRY_NORMALIZE.get(raw_country, raw_country or "Unknown")
+            raw_authors[md_path.stem] = {
+                "name": name,
+                "stem": md_path.stem,
+                "country_raw": raw_country,
+                "country": norm_country,
+                "birth_year": parse_int(fm.get("birth_year")),
+                "death_year": parse_int(fm.get("death_year")),
+                "sex": str(fm.get("sex") or "").strip(),
+                "cover_src": resolve_cover(fm.get("cover"), library_root, att_index),
+            }
+
+        if "book" in tags_norm:
+            title = str(fm.get("title") or md_path.stem).strip()
+            author_list = fm.get("author") or []
+            if isinstance(author_list, str):
+                author_list = [author_list]
+            author_names = [strip_wikilink(a) for a in author_list if strip_wikilink(a)]
+
+            translators = fm.get("translator") or []
+            if isinstance(translators, str):
+                translators = [translators]
+            translators = [strip_wikilink(t) for t in translators if strip_wikilink(t)]
+
+            shelves = fm.get("bookshelves") or []
+            if isinstance(shelves, str):
+                shelves = [shelves]
+            shelves = [strip_wikilink(s) for s in shelves if strip_wikilink(s)]
+
+            rereads = fm.get("reread_dates") or []
+            if isinstance(rereads, str):
+                rereads = [rereads]
+            reread_dates = [parse_iso_date(r) for r in rereads if parse_iso_date(r)]
+
+            date_read = parse_iso_date(fm.get("date_read"))
+            date_added = parse_iso_date(fm.get("date_added"))
+            rating_val = parse_int(fm.get("rating"))
+
+            raw_books.append(
+                {
+                    "title": title,
+                    "short_title": make_short_title(title),
+                    "authors": author_names,
+                    "translators": translators,
+                    "status": str(fm.get("status") or "").strip().lower(),
+                    "rating": rating_val if rating_val and rating_val > 0 else None,
+                    "read_count": parse_int(fm.get("read_count")),
+                    "date_added": date_added,
+                    "date_read": date_read,
+                    "reread_dates": reread_dates,
+                    "language": str(fm.get("language") or "Unknown").strip(),
+                    "publisher": str(fm.get("publisher") or "").strip(),
+                    "original_publish_year": parse_int(fm.get("original_publish_year")),
+                    "pages": parse_int(fm.get("pages")) or 0,
+                    "format": str(fm.get("format") or "unknown").strip().lower(),
+                    "shelves": shelves,
+                    "cover_src": resolve_cover(fm.get("cover"), library_root, att_index),
+                }
+            )
+
+    # All read books with date_read (367/367 in Sapientia)
+    read_raw = [b for b in raw_books if b["status"] == "read" and b["date_read"]]
+    read_raw.sort(key=lambda b: (b["date_read"], b["date_added"], b["title"]))
+
+    books: list[dict[str, Any]] = []
+    used_slugs: set[str] = set()
+    read_author_names: set[str] = set()
+
+    for idx, b in enumerate(read_raw, start=1):
+        base_slug = slugify(f"{idx:03d}-{b['short_title']}")
+        slug = base_slug
+        while slug in used_slugs:
+            slug = f"{base_slug}-{idx}"
+        used_slugs.add(slug)
+
+        cover_rel = ""
+        thumb_rel = ""
+        if b["cover_src"]:
+            optimize_cover(b["cover_src"], assets_covers / f"{slug}.jpg", max_w=320, max_h=480, quality=82)
+            optimize_cover(b["cover_src"], assets_thumbs_covers / f"{slug}.jpg", max_w=110, max_h=165, quality=72)
+            cover_rel = f"assets/covers/{slug}.jpg"
+            thumb_rel = f"assets/thumbs/covers/{slug}.jpg"
+
+        d_read = date.fromisoformat(b["date_read"])
+        year = d_read.year
+        month = d_read.month
+        days_since_added = None
+        if b["date_added"]:
+            d_add = date.fromisoformat(b["date_added"])
+            days_since_added = (d_read - d_add).days
+
+        medium = classify_medium(b["shelves"])
+        broad_medium = classify_broad_medium(medium)
+
+        countries = []
+        countries_raw = []
+        for an in b["authors"]:
+            read_author_names.add(an)
+            am = raw_authors.get(an)
+            if am:
+                c = am["country"]
+                if c and c != "Unknown" and c not in countries:
+                    countries.append(c)
+                rc = am["country_raw"]
+                if rc and rc not in countries_raw:
+                    countries_raw.append(rc)
+
+        books.append(
+            {
+                "id": idx,
+                "slug": slug,
+                "title": b["title"],
+                "short_title": b["short_title"],
+                "authors": b["authors"],
+                "translators": b["translators"],
+                "rating": b["rating"],
+                "date_added": b["date_added"],
+                "date_read": b["date_read"],
+                "year": year,
+                "month": month,
+                "weekday": d_read.strftime("%A"),
+                "days_since_added": days_since_added,
+                "added_same_year": bool(b["date_added"] and b["date_added"].startswith(f"{year}-")),
+                "language": b["language"],
+                "publisher": b["publisher"],
+                "original_publish_year": b["original_publish_year"],
+                "pages": b["pages"],
+                "format": b["format"],
+                "medium": medium,
+                "broad_medium": broad_medium,
+                "shelves": b["shelves"],
+                "countries": countries,
+                "countries_raw": countries_raw,
+                "cover": cover_rel,
+                "thumb": thumb_rel,
+            }
+        )
+
+    # Authors who appear in at least one read book
+    authors: list[dict[str, Any]] = []
+    for an in sorted(read_author_names):
+        am = raw_authors.get(an, {})
+        aslug = slugify(an)
+        portrait_rel = ""
+        portrait_thumb_rel = ""
+        if am.get("cover_src"):
+            optimize_portrait(am["cover_src"], assets_authors / f"{aslug}.jpg", size=180, quality=82)
+            optimize_portrait(am["cover_src"], assets_thumbs_authors / f"{aslug}.jpg", size=76, quality=72)
+            portrait_rel = f"assets/authors/{aslug}.jpg"
+            portrait_thumb_rel = f"assets/thumbs/authors/{aslug}.jpg"
+
+        abooks = [bk for bk in books if an in bk["authors"]]
+        first_year = min(bk["year"] for bk in abooks) if abooks else None
+        authors.append(
+            {
+                "name": an,
+                "slug": aslug,
+                "country": am.get("country") if am.get("country") != "Unknown" else "",
+                "country_raw": am.get("country_raw") or "",
+                "first_read_year": first_year,
+                "all_time_count": len(abooks),
+                "all_time_pages": sum(bk["pages"] for bk in abooks),
+                "portrait": portrait_rel,
+                "portrait_thumb": portrait_thumb_rel,
+            }
+        )
+    authors.sort(key=lambda a: (-a["all_time_count"], -a["all_time_pages"], a["name"]))
+
+    # Currently reading
+    currently_reading: list[dict[str, Any]] = []
+    for b in sorted([x for x in raw_books if x["status"] == "currently-reading"], key=lambda x: x["date_added"], reverse=True):
+        slug = f"cr-{slugify(b['short_title'])}"
+        cover_rel = ""
+        thumb_rel = ""
+        if b["cover_src"]:
+            optimize_cover(b["cover_src"], assets_covers / f"{slug}.jpg", max_w=320, max_h=480, quality=82)
+            optimize_cover(b["cover_src"], assets_thumbs_covers / f"{slug}.jpg", max_w=110, max_h=165, quality=72)
+            cover_rel = f"assets/covers/{slug}.jpg"
+            thumb_rel = f"assets/thumbs/covers/{slug}.jpg"
+        currently_reading.append(
+            {
+                "title": b["title"],
+                "short_title": b["short_title"],
+                "authors": b["authors"],
+                "date_added": b["date_added"],
+                "pages": b["pages"],
+                "language": b["language"],
+                "format": b["format"],
+                "cover": cover_rel,
+                "thumb": thumb_rel,
+            }
+        )
+
+    years_available = sorted({b["year"] for b in books}, reverse=True)
+    highlights = extract_matched_highlights(vault_root, books)
+
+    # Country coordinate lookup restricted to countries present in read books
+    used_countries = {c for b in books for c in b["countries"]}
+    countries_geo = {c: COUNTRY_COORDS[c] for c in sorted(used_countries) if c in COUNTRY_COORDS}
+    missing_geo = sorted(used_countries - set(countries_geo.keys()))
+
+    payload = {
+        "meta": {
+            "generated_on": date.today().isoformat(),
+            "as_of": max(b["date_read"] for b in books) if books else "",
+            "vault_total_books": len(raw_books),
+            "vault_total_authors": len(raw_authors),
+            "read_books_count": len(books),
+            "to_read_count": sum(1 for b in raw_books if b["status"] == "to-read"),
+            "currently_reading_count": len(currently_reading),
+            "years": years_available,
+            "highlights_count": len(highlights),
+            "missing_geo_countries": missing_geo,
+        },
+        "countries_geo": countries_geo,
+        "books": books,
+        "authors": authors,
+        "currently_reading": currently_reading,
+        "highlights": highlights,
+    }
+
+    data_out = out_root / "wrapped_all_time.json"
+    data_out.parent.mkdir(parents=True, exist_ok=True)
+    data_out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    cov_mb = sum(p.stat().st_size for p in assets_covers.glob("*.jpg")) / (1024 * 1024)
+    auth_mb = sum(p.stat().st_size for p in assets_authors.glob("*.jpg")) / (1024 * 1024)
+    thumb_mb = sum(p.stat().st_size for p in (out_root / "assets" / "thumbs").rglob("*.jpg")) / (1024 * 1024)
+    print(f"Wrote {data_out}")
+    print(
+        f"Extracted {len(books)} read books across {len(years_available)} years ({years_available[-1]}–{years_available[0]}) | "
+        f"{len(authors)} read authors | {len(countries_geo)} countries | {len(highlights)} highlights matched"
+    )
+    print(
+        f"Covers: {sum(1 for b in books if b['cover'])}/{len(books)} ({cov_mb:.2f} MB) | "
+        f"Portraits: {sum(1 for a in authors if a['portrait'])}/{len(authors)} ({auth_mb:.2f} MB) | "
+        f"Thumbs: {thumb_mb:.2f} MB | Missing geo: {missing_geo}"
+    )
+    return payload
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Extract all-time Obsidian library reading data.")
+    parser.add_argument("--vault", required=True, type=Path, help="Path to Obsidian vault root (read-only).")
+    parser.add_argument("--out", required=True, type=Path, help="External output directory for derived JSON & assets.")
+    args = parser.parse_args()
+    extract_library(args.vault.resolve(), args.out.resolve())
+
+
+if __name__ == "__main__":
+    main()
