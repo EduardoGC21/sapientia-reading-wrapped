@@ -1,19 +1,31 @@
 # Sapientia Reading Wrapped
 
-Minimalist multi-year and all-time Reading Wrapped generator for Obsidian book libraries (designed around `Library_base.base` + author notes + optional Kindle highlights).
+Minimalist, offline-first multi-year and all-time Reading Wrapped generator for Obsidian book libraries (built around `Library_base.base`, author notes, covers, and optional Kindle highlights).
 
-## Features
+## What It Builds
 
-- **Any Year & All-Time Selector:** Inspect any single reading year or switch to All Time across your complete vault history.
-- **Three Minimalist Themes:** Switch live between **Babel** (Library of Babel / Borges editorial), **Nature** (quiet botanical archival paper), and **Sci-Fi** (architectural monochrome precision).
-- **Restrained Tactile Motion:** Motion timing, easing, and sliding indicators grounded in `chatcn.dev` and `bencho.dev` interaction principles.
-- **Read-Only Against Your Vault:** Reads your Obsidian library strictly read-only and writes generated JSON, optimized cover/portrait thumbnails, and standalone offline HTML to an external output directory (workspace-level `../data/` by default).
+- **Any Year + All-Time Selector:** Switch seamlessly between **All time** and any single reading year with sliding segmented indicators and atomic settling counters.
+- **Three Minimalist Themes:** Live switchable via `[data-theme]` with zero colored top/left card stripes or visual clutter:
+  - **Babel** *(default)* — Warm limestone, near-black printing ink, oxidized oxblood accent, `Newsreader` serif, and a restrained hexagonal architectural projection in the hero.
+  - **Nature** — Daylight botanical linen, deep forest ink, lichen green accent, `Source Serif 4`, and a fine linen weave.
+  - **Sci-Fi** — Graphite, titanium, surgical instrument orange accent, `Space Grotesk` + `IBM Plex Mono`, and a faint 48 px coordinate grid.
+- **Restrained Motion:** Grounded in `chatcn.dev` timing/easing curves (`cubic-bezier(.23, 1, .32, 1)`, `scale(.97)` pointer press, instant keyboard snaps, `prefers-reduced-motion`) and `bencho.dev` tactile sliding indicators and side-sheet drawers.
+- **Read-Only Vault Architecture:** Reads your Obsidian vault strictly read-only and outputs derived JSON, optimized thumbnails, and self-contained HTML outside the Git repository (`../data/site` by default), keeping personal highlights and book covers out of public Git history.
 
-## Quick Start
+## Usage
 
 ```bash
 pip install -r requirements.txt
 python build.py --vault /path/to/your/obsidian/vault --out ../data/site
 ```
 
-Open `<out>/index.html` directly in any browser—no local server required.
+Open `../data/site/index.html` directly in any browser (no server required).
+
+## Repository Structure
+
+- `extract_data.py` — Read-only Obsidian vault parser, cover/portrait optimizer (Pillow), and Kindle highlights matcher.
+- `themes.py` — Single source of truth for Babel, Nature, and Sci-Fi CSS tokens and hero background patterns.
+- `world_geo.py` — Simplified equirectangular world coastline polygons and country coordinates (zero CDN dependencies).
+- `build_app.py` — Standalone offline multi-year interactive web app generator (`index.html`).
+- `build_inline.py` — Compact inline interactive view generator (`inline_preview.html`).
+- `build.py` — One-command CLI orchestrator.
