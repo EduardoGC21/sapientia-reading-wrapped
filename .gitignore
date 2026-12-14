@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Generated local library data, personal covers, and built site outputs
+# Personal Obsidian exports stay in workspace-level ../data/ outside the public repo.
+data/
+dist/
+assets/
+*.local.html
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
